@@ -2,9 +2,6 @@ import csv
 import logging
 import os
 import warnings
-
-import numpy as np
-
 from collections import defaultdict
 from multiprocessing import Process, Queue, cpu_count
 from tempfile import mkstemp
@@ -19,6 +16,7 @@ from axelrod.player import Player
 from .game import Game
 from .match import Match
 from .match_generator import MatchGenerator
+from .random_ import RandomGenerator
 from .result_set import ResultSet
 from .result_matrix import ResultMatrix
 
@@ -57,9 +55,16 @@ class Tournament(object):
         normal : bool
             Set to TRUE for a normal distribution from which the number of turns are selected.
             It defaults to FALSE. If normal and uniform are both FALSE, a fixed number of tunrs will be used.
+            The distribution has mean `turns` and standard deviation `deviation`.
         uniform : bool
             Set to TRUE for a uniform distribution from which the number of turns are selected.
             It defaults to FALSE. If normal and uniform are both FALSE, a fixed number of tunrs will be used.
+            The number of turns is between `turns - deviation` and `turns + deviation`, both included.
+        deviation : integer
+            The spread of the number of turns if normal or uniform is TRUE.
+            Every match has at least one turn: a smaller draw is raised to 1. If the deviation is
+            large compared to `turns`, this makes one turn matches more common and the mean
+            number of turns greater than `turns`.
         prob_end : float
             The probability of a given turn ending a match
         repetitions : integer
@@ -74,6 +79,9 @@ class Tournament(object):
             Mapping attribute names to values which should be passed to players.
             The default is to use the correct values for turns, game and noise
             but these can be overridden if desired.
+        seed : integer
+            The seed for all random values of the tournament: the players' choices, the noise and
+            the number of turns. The same seed gives the same matches, for any number of processes.
         """
         if game is None:
             self.game = Game()
@@ -91,13 +99,8 @@ class Tournament(object):
             turns = DEFAULT_TURNS
 
         self.turns = turns
-        
-        if normal is None:
-            self.normal = False
-        if uniform is None:
-            self.uniform = False
-
-        self.uniform = uniform
+        self.normal = bool(normal)
+        self.uniform = bool(uniform)
         self.deviation = deviation
         self.prob_end = prob_end
         self.match_generator = MatchGenerator(
@@ -452,22 +455,21 @@ class Tournament(object):
         player2 = self.players[p2_index].clone()
         match_params["players"] = (player1, player2)
         match_params["seed"] = seed
-        for _ in range(repetitions):
-
-            if self.normal is True:
-                match_params["turns"] = int(
-                    np.random.default_rng().normal(self.turns, self.deviation, None)
-                )
-            elif self.uniform is True:
-                low = self.turns - self.deviation
-                high = self.turns + self.deviation + 1
-                match_params["turns"] = int(np.random.uniform(low, high))
-            else:
-                match_params["turns"] = self.turns
-
-            # print("Generated: {} turns for this match".format(match_params["turns"]))
-
+        random_length = self.normal or self.uniform
+        if random_length:
+            random_generator = RandomGenerator(seed=seed)
+        else:
+            # Replaying one match continues its random stream, so that the
+            # repetitions are independent.
             match = Match(**match_params)
+
+        for _ in range(repetitions):
+            if random_length:
+                # The length is a match attribute that players can use, so each
+                # length needs a new match, with a seed of its own.
+                match_params["turns"] = self._sample_turns(random_generator)
+                match_params["seed"] = random_generator.random_seed_int()
+                match = Match(**match_params)
             match.play()
 
             if build_results:
@@ -477,6 +479,25 @@ class Tournament(object):
 
             interactions[index_pair].append([match.result, results])
         return interactions
+
+    def _sample_turns(self, random_generator: RandomGenerator) -> int:
+        """
+        Draw the number of turns of a match, which is at least 1.
+        Parameters
+        ----------
+        random_generator : RandomGenerator
+            The source of the draw
+        Returns
+        -------
+        integer
+        """
+        if self.normal:
+            turns = random_generator.normal(self.turns, self.deviation)
+        else:
+            low = self.turns - self.deviation
+            high = self.turns + self.deviation + 1
+            turns = random_generator.uniform(low, high)
+        return max(1, int(turns))
 
     def _calculate_results(self, interactions):
         results = []

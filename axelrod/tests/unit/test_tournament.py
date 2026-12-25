@@ -4,6 +4,7 @@ import logging
 import os
 import pathlib
 import pickle
+import tempfile
 import unittest
 import warnings
 from multiprocessing import Queue, cpu_count
@@ -676,7 +677,7 @@ class TestTournament(unittest.TestCase):
                 for repetition in plays:
                     actions, results = repetition
                     self.assertEqual(len(actions), turns)
-                    self.assertEqual(len(results), 10)
+                    self.assertEqual(len(results), 11)
 
         # Check that matches no longer exist
         self.assertEqual((len(list(chunk_generator))), 0)
@@ -783,6 +784,167 @@ class TestTournament(unittest.TestCase):
         results1 = tournament1.play()
         results2 = tournament2.play()
         self.assertNotEqual(results1, results2)
+
+
+class TestTournamentRepetitions(unittest.TestCase):
+    """Repetitions of a pairing must be independent samples, and everything
+    about them must follow from the tournament seed."""
+
+    @staticmethod
+    def play_interactions(processes=None, seed=11, players=None, **kwargs):
+        """Play a tournament and return {(p1, p2, repetition): actions}."""
+        if players is None:
+            players = [axl.Random(), axl.Random(0.3), axl.TitForTat()]
+        tournament = axl.Tournament(players, seed=seed, **kwargs)
+        with tempfile.TemporaryDirectory() as directory:
+            filename = os.path.join(directory, "interactions.csv")
+            tournament.play(
+                filename=filename, processes=processes, progress_bar=False
+            )
+            df = pd.read_csv(filename)
+        return {
+            (row[0], row[1], row[2]): row[3]
+            for row in df[
+                ["Player index", "Opponent index", "Repetition", "Actions"]
+            ].itertuples(index=False)
+        }
+
+    def assert_repetitions_differ(self, interactions, pair, repetitions):
+        actions = [interactions[pair + (r,)] for r in range(repetitions)]
+        self.assertEqual(len(set(actions)), repetitions)
+
+    def test_fixed_length_repetitions_are_independent(self):
+        interactions = self.play_interactions(turns=50, repetitions=5)
+        self.assert_repetitions_differ(interactions, (0, 1), 5)
+
+    def test_noisy_repetitions_are_independent(self):
+        interactions = self.play_interactions(
+            players=[axl.Cooperator(), axl.TitForTat()],
+            turns=100,
+            repetitions=5,
+            noise=0.3,
+        )
+        self.assert_repetitions_differ(interactions, (0, 1), 5)
+
+    def test_random_length_repetitions_are_independent(self):
+        for distribution in ("normal", "uniform"):
+            with self.subTest(distribution=distribution):
+                # A zero deviation leaves all matches with the same length, so
+                # that only the actions can make the repetitions differ.
+                interactions = self.play_interactions(
+                    turns=50, deviation=0, repetitions=5, **{distribution: True}
+                )
+                openings = {interactions[(0, 1, r)][:49] for r in range(5)}
+                self.assertEqual(len(openings), 5)
+
+    def test_fixed_length_matches_a_replayed_match(self):
+        """The repetitions are successive plays of one seeded match."""
+        tournament = axl.Tournament(
+            [axl.Random(), axl.Random(0.3)], turns=20, repetitions=4, seed=5
+        )
+        for chunk in tournament.match_generator.build_match_chunks():
+            (p1_index, p2_index), _, repetitions, seed = chunk
+            players = [
+                tournament.players[index].clone() for index in (p1_index, p2_index)
+            ]
+            match = axl.Match(players, turns=20, seed=seed)
+            expected = [match.play() for _ in range(repetitions)]
+            results = tournament._play_matches(chunk)[(p1_index, p2_index)]
+            self.assertEqual([actions for actions, _ in results], expected)
+
+    def test_random_lengths_are_reproducible(self):
+        for distribution in ("normal", "uniform"):
+            with self.subTest(distribution=distribution):
+                kwargs = {
+                    "turns": 50,
+                    "deviation": 20,
+                    "repetitions": 5,
+                    distribution: True,
+                }
+                serial = self.play_interactions(**kwargs)
+                self.assertEqual(serial, self.play_interactions(**kwargs))
+                self.assertEqual(
+                    serial, self.play_interactions(processes=2, **kwargs)
+                )
+                self.assertNotEqual(
+                    serial, self.play_interactions(**{**kwargs, "seed": 12})
+                )
+
+    def test_random_lengths_do_not_use_numpy_global_state(self):
+        np.random.seed(0)
+        expected = np.random.random()
+        np.random.seed(0)
+        self.play_interactions(turns=50, deviation=20, uniform=True)
+        self.assertEqual(np.random.random(), expected)
+
+    def test_random_lengths_vary_between_repetitions_and_pairs(self):
+        for distribution in ("normal", "uniform"):
+            with self.subTest(distribution=distribution):
+                interactions = self.play_interactions(
+                    turns=200, deviation=50, repetitions=10, **{distribution: True}
+                )
+                for pair in ((0, 1), (0, 2), (1, 2)):
+                    lengths = {len(interactions[pair + (r,)]) for r in range(10)}
+                    self.assertGreater(len(lengths), 1)
+                first_lengths = {
+                    len(interactions[pair + (0,)]) for pair in ((0, 1), (0, 2), (1, 2))
+                }
+                self.assertGreater(len(first_lengths), 1)
+
+    def test_parallel_workers_do_not_share_random_lengths(self):
+        """Workers are forks of one process, so a draw from global random state
+        gives different pairs the same lengths."""
+        for seed in (None, 11):
+            with self.subTest(seed=seed):
+                interactions = self.play_interactions(
+                    players=[axl.Cooperator() for _ in range(6)],
+                    processes=2,
+                    seed=seed,
+                    turns=200,
+                    deviation=100,
+                    uniform=True,
+                    repetitions=8,
+                )
+                pairs = {key[:2] for key in interactions if key[0] <= key[1]}
+                lengths = {
+                    tuple(len(interactions[pair + (r,)]) for r in range(8))
+                    for pair in pairs
+                }
+                self.assertEqual(len(pairs), 21)
+                self.assertEqual(len(lengths), 21)
+
+    def test_uniform_lengths_cover_the_inclusive_range(self):
+        interactions = self.play_interactions(
+            turns=10, deviation=2, uniform=True, repetitions=100
+        )
+        lengths = {len(actions) for actions in interactions.values()}
+        self.assertEqual(lengths, {8, 9, 10, 11, 12})
+
+    def test_random_lengths_are_at_least_one_turn(self):
+        for distribution in ("normal", "uniform"):
+            with self.subTest(distribution=distribution):
+                # Most draws are below one turn. Without a minimum they give
+                # empty matches, whose scores per turn can't be calculated.
+                interactions = self.play_interactions(
+                    turns=1, deviation=20, repetitions=20, **{distribution: True}
+                )
+                lengths = [len(actions) for actions in interactions.values()]
+                self.assertEqual(min(lengths), 1)
+                self.assertGreater(max(lengths), 1)
+
+    def test_distribution_flags(self):
+        players = [axl.Cooperator(), axl.Defector()]
+        for normal, uniform in [
+            (None, None),
+            (False, False),
+            (True, None),
+            (None, True),
+        ]:
+            tournament = axl.Tournament(
+                players, normal=normal, uniform=uniform, deviation=1
+            )
+            self.assertIs(tournament.normal, bool(normal))
+            self.assertIs(tournament.uniform, bool(uniform))
 
 
 class TestProbEndTournament(unittest.TestCase):
