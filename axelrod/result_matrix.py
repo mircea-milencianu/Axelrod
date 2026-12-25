@@ -2,6 +2,8 @@ import operator
 import os
 
 import pandas as pd
+import tqdm
+
 
 class ResultMatrix:
     """
@@ -17,7 +19,7 @@ class ResultMatrix:
         repetitions,
         run_scope,
         tour_type,
-        progress_bar,
+        progress_bar=True,
     ):
         """
         Parameters
@@ -33,7 +35,7 @@ class ResultMatrix:
             processes : integer
                 The number of processes to be used for parallel processing
             progress_bar: boolean
-                If a progress bar will be shown.
+                If a progress bar will be shown. Defaults to True.
         """
         self.filename = filename
         self.players, self.repetitions = players, repetitions
@@ -44,12 +46,13 @@ class ResultMatrix:
         self.tour_type = tour_type
 
         if progress_bar:
-            self.progress_bar = tqdm.tqdm(total=25, desc="Analysing")
+            self.progress_bar = tqdm.tqdm(total=1, desc="Analysing")
 
         df = pd.read_csv(self.filename)
         self.process_tournament_results(df)
 
         if progress_bar:
+            self.progress_bar.update(1)
             self.progress_bar.close()
 
     def process_tournament_results(self, df):
